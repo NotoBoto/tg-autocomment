@@ -439,6 +439,10 @@ def api_key_error(cfg) -> str:
             "«Проверить обновления») или укажите свои API ID и API Hash с my.telegram.org")
 
 
+JOIN_PAUSE = 2   # сек между вступлениями в каналы из списка
+MUTE_FOREVER = 2 ** 31 - 1   # «выключить уведомления навсегда» в Telegram
+
+
 def wait_text(seconds: int) -> str:
     """40 → «40 с», 125 → «3 мин», 7500 → «2 ч 5 мин» (минуты округляем вверх)."""
     seconds = max(int(seconds or 0), 0)
@@ -1605,19 +1609,27 @@ class Engine:
     def cancel_login(self):
         self.stop()
 
-    async def _resolve_channel(self, name: str):
-        """Канал по записи из списка (см. normalize_channel). ValueError — с понятной причиной."""
+    async def _resolve_channel(self, name: str, join: bool = False):
+        """Канал по записи из списка (см. normalize_channel). ValueError — с понятной причиной.
+        join — аккаунт не в канале: вступить и выключить уведомления (каналы из списка в настройках;
+        для поста по ссылке не вступаем)."""
         from telethon.tl import functions, types
         if name.startswith("t.me/+"):   # ссылка-приглашение в закрытый канал
+            invite = name[len("t.me/+"):]
             try:
-                inv = await self.client(functions.messages.CheckChatInviteRequest(name[len("t.me/+"):]))
+                inv = await self.client(functions.messages.CheckChatInviteRequest(invite))
             except (errors.InviteHashExpiredError, errors.InviteHashInvalidError):
                 raise ValueError("ссылка-приглашение недействительна или устарела")
             if isinstance(inv, types.ChatInviteAlready):
                 return inv.chat
-            # Вступать сами не будем — это действие от имени аккаунта
-            raise ValueError("аккаунт не состоит в этом канале — вступите в него по ссылке в Telegram "
-                             "и перезапустите аккаунт")
+            if not join:
+                raise ValueError("аккаунт не состоит в этом канале — вступите в него по ссылке в Telegram")
+            upd = await self._join(functions.messages.ImportChatInviteRequest(invite))
+            ent = next((c for c in getattr(upd, "chats", []) if isinstance(c, types.Channel)), None)
+            if ent is None:
+                raise ValueError("вступили по ссылке, но Telegram не вернул канал — перезапустите аккаунт")
+            await self._after_join(ent)
+            return ent
         if name.startswith("t.me/c/"):   # закрытый канал по id
             peer = int("-100" + name[len("t.me/c/"):])
             try:
@@ -1631,8 +1643,44 @@ class Engine:
             try:
                 return await self.client.get_entity(peer)
             except ValueError:
-                raise ValueError("аккаунт не состоит в этом закрытом канале")
-        return await self.client.get_entity(name)
+                raise ValueError("аккаунт не состоит в этом закрытом канале — по ссылке на пост вступить "
+                                 "нельзя, укажите вместо неё ссылку-приглашение t.me/+…")
+        ent = await self.client.get_entity(name)
+        if join and getattr(ent, "left", False):   # публичный канал, аккаунт в нём не состоит
+            await self._join(functions.channels.JoinChannelRequest(ent))
+            await self._after_join(ent)
+        return ent
+
+    async def _join(self, request):
+        """Вступить в канал (запрос Telegram). Ошибки — ValueError с понятной причиной."""
+        try:
+            res = await self.client(request)
+        except errors.InviteRequestSentError:
+            raise ValueError("в канал вступают по заявке — она отправлена; когда её одобрят, "
+                             "перезапустите аккаунт")
+        except errors.ChannelsTooMuchError:
+            raise ValueError("аккаунт уже состоит в слишком многих каналах и группах (лимит Telegram — 500), "
+                             "выйдите из ненужных")
+        except errors.FloodWaitError as e:
+            raise ValueError(f"Telegram просит подождать {wait_text(e.seconds)} перед вступлением в канал — "
+                             "перезапустите аккаунт позже")
+        except (errors.ChannelPrivateError, errors.ChannelInvalidError):
+            raise ValueError("канал закрыт или аккаунт в нём забанен — вступить не получилось")
+        await asyncio.sleep(JOIN_PAUSE)   # несколько вступлений подряд — не частим, чтобы не словить FloodWait
+        return res
+
+    async def _after_join(self, ent):
+        """Только что вступили: выключаем уведомления канала навсегда — читает его программа, не человек."""
+        from telethon.tl import functions, types
+        title = self._channel_title(ent)
+        try:
+            await self.client(functions.account.UpdateNotifySettingsRequest(
+                peer=types.InputNotifyPeer(await self.client.get_input_entity(ent)),
+                settings=types.InputPeerNotifySettings(mute_until=MUTE_FOREVER)))
+        except errors.RPCError as e:
+            self.log.warning("Подписался на канал %s, но выключить уведомления не вышло: %s", title, e)
+            return
+        self.log.info("Подписался на канал %s, уведомления выключены", title)
 
     @staticmethod
     def _channel_title(ent) -> str:
@@ -1648,9 +1696,9 @@ class Engine:
                 self._watched[name] = old[name]
                 continue
             try:
-                ent = await self._resolve_channel(name)
+                ent = await self._resolve_channel(name, join=True)
             except Exception as e:
-                self.log.error("Канал %s не найден — пропускаю: %s", channel_label(name), e)
+                self.log.error("Канал %s пропускаю: %s", channel_label(name), e)
                 continue
             self._watched[name] = ent
             self.channel_names[utils.get_peer_id(ent)] = self._channel_title(ent)
