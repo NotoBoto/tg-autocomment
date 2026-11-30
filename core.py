@@ -250,6 +250,12 @@ def done_file(cfg) -> Path:
     return BASE / f"done_posts_{cfg['id']}.txt"
 
 
+def session_files(cfg) -> list[Path]:
+    """Файл сессии Telegram профиля (полный доступ к аккаунту) и его журнал SQLite."""
+    s = BASE / f"{cfg['session_name']}.session"
+    return [s, s.with_name(s.name + "-journal")]
+
+
 def channels(cfg) -> list[str]:
     """Список каналов; старый конфиг с одним "channel" тоже понимаем."""
     chans = cfg.get("channels") or ([cfg["channel"]] if cfg.get("channel") else [])
@@ -1314,6 +1320,7 @@ class Engine:
       ("login_error", text)
       ("code_sent", None)
       ("me", name)
+      ("logged_out", ok)               вышли из аккаунта (ok=False — сеанс на сервере мог остаться)
       ("pending", Pending)             новый пост ждёт решения
       ("pending_update", Pending)
       ("pending_done", (key, result))  published / skipped
@@ -1403,17 +1410,27 @@ class Engine:
     async def _start(self):
         if self.client:
             await self._stop()
-        cfg = self.cfg
         self._emit("status", "connecting")
         self._gen_lock = asyncio.Lock()
         self._channels_lock = asyncio.Lock()
         self._dialogs_loaded = False   # новое подключение — список чатов загрузим заново при надобности
+        if not await self._connect():
+            return
+        if await self.client.is_user_authorized():
+            await self._after_login()
+        else:
+            self._emit("status", "login")
+            self._emit("login_needed")
+
+    async def _connect(self) -> bool:
+        """Подключиться к Telegram с сессией профиля. Не вышло — в журнале причина, статус «остановлено»."""
+        cfg = self.cfg
         try:
             proxy = telegram_proxy(cfg)
         except ValueError as e:
             self._emit("status", "stopped")
             self.log.error("Прокси: %s", e)
-            return
+            return False
         kw = {}
         if proxy and proxy["type"] == "mtproxy":
             kw = {"connection": connection.ConnectionTcpMTProxyRandomizedIntermediate,
@@ -1436,12 +1453,8 @@ class Engine:
             else:
                 self.log.error("Не удалось подключиться к Telegram: %s — если Telegram у вас "
                                "заблокирован, включите VPN (см. «Настройки» → «Продвинутые настройки» → «Прокси»)", e)
-            return
-        if await self.client.is_user_authorized():
-            await self._after_login()
-        else:
-            self._emit("status", "login")
-            self._emit("login_needed")
+            return False
+        return True
 
     async def _stop(self):
         if self._qr_task:
@@ -1459,6 +1472,48 @@ class Engine:
             self.log.info("Остановлено")
         self.running = False
         self._emit("status", "stopped")
+
+    def logout(self):
+        """Выйти из аккаунта Telegram: сеанс завершается и на сервере Telegram, файл сессии удаляется.
+        Следующий запуск откроет окно входа — можно войти в другой аккаунт.
+        Событие ("logged_out", ok): ok=False — сеанс на сервере завершить не удалось (нет связи)."""
+        return self._submit(self._logout())
+
+    async def _logout(self):
+        if self._qr_task:
+            self._qr_task.cancel()
+            self._qr_task = None
+        if self._poll_task:
+            self._poll_task.cancel()
+            self._poll_task = None
+        self.running = False   # не пишем «Остановлено» — ниже своё сообщение
+        if not self.client and session_files(self.cfg)[0].exists():
+            self._emit("status", "connecting")
+            await self._connect()   # не вышло — файл сессии всё равно удалим ниже
+        ok = self.client is not None or not session_files(self.cfg)[0].exists()
+        if self.client:
+            try:
+                if await self.client.is_user_authorized():
+                    if await self.client.log_out():
+                        self.client = None   # log_out сам отключился и удалил файл; клиент больше не годен
+                    else:
+                        ok = False
+            except Exception as e:
+                self.log.warning("Не удалось завершить сеанс на сервере Telegram: %s", e)
+                ok = False
+        await self._stop()   # отключиться (файл сессии закрывается) и убрать очередь
+        for f in session_files(self.cfg):
+            try:
+                f.unlink(missing_ok=True)
+            except OSError as e:
+                self.log.error("Не удалось удалить %s: %s", f.name, e)
+        was = self.me_name
+        self.me_name = ""
+        self.log.info("Вышли из аккаунта Telegram%s", f" «{was}»" if was else "")
+        if not ok:
+            self.log.warning("Сеанс на сервере Telegram мог остаться — завершите его в Telegram: "
+                             "Настройки → Устройства")
+        self._emit("logged_out", ok)
 
     def _login_error(self, text: str):
         self.log.warning("Вход в Telegram: %s", text)

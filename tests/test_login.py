@@ -88,3 +88,75 @@ def test_no_client(engine):
                                       (3600, "1 ч"), (7500, "2 ч 5 мин")])
 def test_wait_text(sec, text):
     assert core.wait_text(sec) == text
+
+
+# --- выход из аккаунта Telegram («Выйти из Telegram» в строке «Профиль») ---
+
+class LogoutClient:
+    def __init__(self, files, authorized=True, server_ok=True):
+        self.files, self.authorized, self.server_ok = files, authorized, server_ok
+        self.logged_out = self.disconnected = False
+
+    async def is_user_authorized(self):
+        return self.authorized
+
+    async def log_out(self):   # как в Telethon: при успехе отключается и удаляет файл сессии
+        if not self.server_ok:
+            return False
+        self.logged_out = True
+        self.files[0].unlink()
+        return True
+
+    async def disconnect(self):
+        self.disconnected = True
+
+
+@pytest.fixture
+def logout_engine(engine, tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "BASE", tmp_path)
+    engine.cfg["session_name"] = "account_pytest"
+    files = core.session_files(engine.cfg)
+    for f in files:
+        f.write_text("x")
+    return engine, files
+
+
+def test_logout_running(logout_engine):
+    engine, files = logout_engine
+    client = engine.client = LogoutClient(files)
+    engine.me_name = "Тестер"
+    engine.logout().result(timeout=5)
+    assert client.logged_out and engine.client is None
+    assert not any(f.exists() for f in files)
+    assert engine.me_name == "" and engine.status == "stopped"
+    assert events(engine, "logged_out") == [True]
+
+
+def test_logout_server_refused(logout_engine):
+    """Сеанс на сервере не завершился — файл всё равно удаляем, но говорим об этом."""
+    engine, files = logout_engine
+    client = engine.client = LogoutClient(files, server_ok=False)
+    engine.logout().result(timeout=5)
+    assert client.disconnected and engine.client is None
+    assert not any(f.exists() for f in files)
+    assert events(engine, "logged_out") == [False]
+
+
+def test_logout_stopped_no_connection(logout_engine):
+    """Профиль остановлен, подключиться не вышло — файл сессии удаляем, ok=False."""
+    engine, files = logout_engine
+
+    async def no_connect():
+        return False
+    engine._connect = no_connect
+    engine.logout().result(timeout=5)
+    assert not any(f.exists() for f in files)
+    assert events(engine, "logged_out") == [False]
+
+
+def test_logout_without_session(logout_engine):
+    engine, files = logout_engine
+    for f in files:
+        f.unlink()
+    engine.logout().result(timeout=5)
+    assert events(engine, "logged_out") == [True]

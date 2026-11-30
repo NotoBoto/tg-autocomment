@@ -17,7 +17,7 @@ import zlib
 from collections import Counter
 from datetime import datetime, timedelta
 from pathlib import Path
-from tkinter import filedialog, ttk
+from tkinter import Menu, filedialog, ttk
 from tkinter import messagebox as tk_messagebox
 
 import customtkinter as ctk
@@ -54,7 +54,7 @@ REPORT_PERIODS = {"Сегодня": 0, "Вчера": 1, "7 дней": 7, "30 д�
 CLEAR_PERIODS = {"Старше дня": 1, "Недели": 7, "Месяца": 30, "Своё": None, "Все записи": 0}
 CLEAR_UNITS = {"дней": 1, "часов": 1 / 24}
 REPORT_MAX_ROWS = 2000   # больше в таблице не показываем — тормозит; выгрузка берёт все
-ALL_ACCOUNTS, ALL_CHANNELS = "Все аккаунты", "Все каналы"
+ALL_ACCOUNTS, ALL_CHANNELS = "Все профили", "Все каналы"
 # Что попадает в «Копировать отчёт» и «Текст (.txt)» — выбирается в окне «Что включать…»
 REPORT_FIELDS = {"summary": "Заголовок и итоги", "number": "Номер по порядку", "time": "Дата и время",
                  "channel": "Канал и номер поста", "account": "Аккаунт (если их несколько)",
@@ -660,6 +660,7 @@ class App(ctk.CTk):
         self.engines: dict[str, Engine] = {p["id"]: Engine(p) for p in self.conf["profiles"]}
         self.update_show_names()
         self.login_dialog: LoginDialog | None = None
+        self.logging_out: set[str] = set()   # профили, которые сейчас выходят из Telegram
         self.login_waiting: list[str] = []   # профили, ждущие окна входа (оно одно на всех)
         self.selected: str | None = None     # Pending.uid
         self.shown_comment: dict[str, str] = {}
@@ -928,18 +929,21 @@ class App(ctk.CTk):
     def _build_profile_bar(self):
         pb = ctk.CTkFrame(self)
         pb.pack(fill="x", padx=12, pady=(4, 0))
-        ctk.CTkLabel(pb, text="Аккаунт:").pack(side="left", padx=(12, 6), pady=8)
+        ctk.CTkLabel(pb, text="Профиль:").pack(side="left", padx=(12, 6), pady=8)
         self.profile_menu = ctk.CTkOptionMenu(pb, values=["—"], width=200, command=self.on_profile_menu)
         self.profile_menu.pack(side="left")
         self.profile_state = ctk.CTkLabel(pb, text="", text_color="gray")
         self.profile_state.pack(side="left", padx=12)
-        self.del_btn = ctk.CTkButton(pb, text="Удалить", width=80, fg_color=GRAY, hover_color=GRAY_HOVER,
-                                     command=self.delete_profile)
-        self.del_btn.pack(side="right", padx=(4, 10))
-        ctk.CTkButton(pb, text="Переименовать", width=120, fg_color=GRAY, hover_color=GRAY_HOVER,
-                      command=self.rename_profile).pack(side="right", padx=4)
-        ctk.CTkButton(pb, text="+ Добавить аккаунт", width=150,
+        # «Переименовать» и «Удалить» — в меню «⋯»: иначе строка не помещается в окно
+        self.more_btn = ctk.CTkButton(pb, text="⋯", width=36, fg_color=GRAY, hover_color=GRAY_HOVER,
+                                      font=ctk.CTkFont(size=18, weight="bold"), command=self.show_profile_menu)
+        self.more_btn.pack(side="right", padx=(4, 10))
+        ctk.CTkButton(pb, text="+ Добавить профиль", width=150,
                       command=self.add_profile).pack(side="right", padx=4)
+        # Выход из Telegram: сеанс завершается, потом можно войти в другой аккаунт — профиль остаётся
+        self.logout_btn = ctk.CTkButton(pb, text="Выйти из Telegram", width=140, fg_color=GRAY,
+                                        hover_color=GRAY_HOVER, command=self.logout_telegram)
+        self.logout_btn.pack(side="right", padx=4)
         # Только при нескольких профилях
         self.profile_run_btn = ctk.CTkButton(pb, text="", width=150, command=self.toggle_profile)
         self.enabled_sw = ctk.CTkSwitch(pb, text="Запускать со всеми", command=self.on_enabled)
@@ -954,7 +958,13 @@ class App(ctk.CTk):
             text += f" · {e.me_name}"
         self.profile_state.configure(text=f"● {text}", text_color=color)
         multi = len(names) > 1
-        self.del_btn.configure(state="normal" if multi else "disabled")
+        if self.cfg["id"] in self.logging_out:
+            self.logout_btn.configure(state="disabled", text="Выхожу…")
+        else:
+            # Выходить есть откуда: вошли или на диске лежит сессия. Во время подключения и входа — нельзя
+            can = e.status == "running" or (
+                e.status == "stopped" and core.session_files(self.cfg)[0].exists())
+            self.logout_btn.configure(state="normal" if can else "disabled", text="Выйти из Telegram")
         if multi:
             active = e.status != "stopped"
             self.profile_run_btn.configure(
@@ -966,6 +976,15 @@ class App(ctk.CTk):
         else:
             self.profile_run_btn.pack_forget()
             self.enabled_sw.pack_forget()
+
+    def show_profile_menu(self):
+        m = Menu(self, tearoff=0)
+        m.add_command(label="Переименовать профиль…", command=self.rename_profile)
+        m.add_command(label="Удалить профиль…", command=self.delete_profile,
+                      state="normal" if len(self.engines) > 1 else "disabled")
+        b = self.more_btn
+        m.update_idletasks()   # кнопка у правого края окна — меню раскрываем влево от неё
+        m.tk_popup(b.winfo_rootx() + b.winfo_width() - m.winfo_reqwidth(), b.winfo_rooty() + b.winfo_height())
 
     def leave_profile(self) -> bool:
         """Перед переключением: сохраняем форму настроек и спрашиваем про промпт."""
@@ -1010,7 +1029,7 @@ class App(ctk.CTk):
     def add_profile(self):
         if not self.leave_profile():
             return
-        name = self.ask_name("Новый аккаунт", "Название профиля (например, имя аккаунта):")
+        name = self.ask_name("Новый профиль", "Название профиля (например, имя аккаунта):")
         if not name:
             return
         base = self.cfg
@@ -1019,7 +1038,7 @@ class App(ctk.CTk):
         self.update_show_names()
         self.switch_profile(p["id"])
         log.info("Добавлен профиль «%s»", name)
-        messagebox.showinfo("Новый аккаунт", (
+        messagebox.showinfo("Новый профиль", (
             f"Настройки и промпт скопированы из «{base['name']}» — поменяйте, что нужно, "
             "во вкладках «Настройки» и «Промпт».\n\n"
             "Затем нажмите «▶ Запустить только этот» (или общий «▶ Запустить») — откроется вход "
@@ -1043,12 +1062,13 @@ class App(ctk.CTk):
                                    + (f"\n\nВ очереди от этого аккаунта: {waiting} — они пропадут." if waiting else "")):
             return
         e.close()
-        session = BASE / f"{p['session_name']}.session"
+        files = core.session_files(p)
+        session = files[0]
         if session.exists() and messagebox.askyesno("Файл сессии", (
                 f"Удалить и файл сессии {session.name}?\n\n"
                 "Он даёт полный доступ к аккаунту Telegram. Если аккаунт больше не нужен — лучше удалить; "
                 "чтобы вернуть его, придётся снова войти.")):
-            for f in (session, session.with_name(session.name + "-journal")):
+            for f in files:
                 f.unlink(missing_ok=True)
         core.done_file(p).unlink(missing_ok=True)
         if self.login_dialog and self.login_dialog.engine is e:
@@ -1059,6 +1079,39 @@ class App(ctk.CTk):
         self.update_show_names()
         log.info("Профиль «%s» удалён", p["name"])
         self.switch_profile(self.conf["profiles"][0]["id"])
+
+    def logout_telegram(self):
+        """Выйти из аккаунта Telegram открытого профиля — чтобы войти в другой. Настройки и промпт остаются."""
+        p, e = self.cfg, self.engine
+        who = f" «{e.me_name}»" if e.me_name else ""
+        waiting = len(e.pending)
+        if not messagebox.askyesno("Выйти из Telegram", (
+                f"Выйти из аккаунта Telegram{who} в профиле «{p['name']}»?\n\n"
+                "Сеанс завершится (пропадёт из «Устройств» в Telegram), файл сессии удалится. "
+                "Настройки и промпт профиля останутся — потом можно войти в этот же или другой аккаунт."
+                + (f"\n\nВ очереди от этого профиля: {waiting} — они пропадут." if waiting else ""))):
+            return
+        self.logging_out.add(p["id"])
+        self.render_profile_bar()
+        e.logout()
+
+    def on_logged_out(self, e: Engine, ok: bool):
+        self.logging_out.discard(e.cfg["id"])
+        if e.cfg["id"] not in self.engines:   # профиль удалили, пока выходили
+            return
+        self.render_status()
+        text = "Вы вышли из аккаунта Telegram"
+        if len(self.engines) > 1:
+            text += f" в профиле «{e.cfg['name']}»"
+        text += "."
+        if not ok:
+            text += ("\n\nСеанс на сервере Telegram завершить не удалось (нет связи?). Файл сессии удалён, "
+                     "но лучше завершите сеанс и вручную: Telegram → Настройки → Устройства.")
+        if e is not self.engine:
+            messagebox.showinfo("Выйти из Telegram", text)
+            return
+        if self.ask("Выйти из Telegram", text + "\n\nВойти в другой аккаунт сейчас?", "Войти", "Позже"):
+            self.toggle_profile()
 
     def on_enabled(self):
         self.cfg["enabled"] = bool(self.enabled_sw.get())
@@ -1684,7 +1737,7 @@ class App(ctk.CTk):
             "3. Заполните вкладку «Промпт» — инструкцию для нейросети (для «Без нейросети» промпт не нужен: "
             "пасты вводятся тут же, в блоке «Нейросеть»)\n"
             "4. Нажмите «Сохранить», затем «▶ Запустить» — программа предложит войти в Telegram\n"
-            "Нужно несколько аккаунтов? «+ Добавить аккаунт» вверху — у каждого свои настройки и промпт"
+            "Нужно несколько аккаунтов? «+ Добавить профиль» вверху — у каждого свои настройки и промпт"
         )).pack(padx=14, pady=10, anchor="w")
 
         def section(title, hint=None):
@@ -2805,7 +2858,7 @@ class App(ctk.CTk):
                 lines[0] += f", {datetime.now():%d.%m.%Y}"
             elif period == "Вчера":
                 lines[0] += f", {datetime.now() - timedelta(days=1):%d.%m.%Y}"
-            for menu, every, title in ((self.rep_account, ALL_ACCOUNTS, "Аккаунт"),
+            for menu, every, title in ((self.rep_account, ALL_ACCOUNTS, "Профиль"),
                                        (self.rep_channel, ALL_CHANNELS, "Канал")):
                 if menu.get() != every:
                     lines.append(f"{title}: {menu.get()}")
@@ -3147,6 +3200,8 @@ class App(ctk.CTk):
         elif kind in ("qr", "code_sent", "password_needed", "login_error"):
             if own_dialog:
                 own_dialog.on_event(kind, data)
+        elif kind == "logged_out":
+            self.on_logged_out(e, data)
         elif kind == "me":
             if own_dialog:
                 own_dialog.close()
